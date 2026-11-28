@@ -1,11 +1,14 @@
 import os
+import re
 import uuid
+import shutil
+import asyncio
 import logging
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from typing import Dict, Any
+from typing import Dict, Any, List, Optional, Tuple
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, Message, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -19,19 +22,23 @@ from dotenv import load_dotenv
 from formatter import EitaaFormatter
 from eitaayar import EitaayarClient
 
+
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-type", "text/plain")
         self.end_headers()
         self.wfile.write(b"PUT PR Bot is Live and Healthy! 200 OK")
+
     def log_message(self, format, *args):
         pass
+
 
 def run_health_server():
     port = int(os.environ.get("PORT", 10000))
     server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
     server.serve_forever()
+
 
 load_dotenv()
 
@@ -45,7 +52,216 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 PENDING_POSTS: Dict[str, Dict[str, Any]] = {}
+MEDIA_GROUPS: Dict[str, Dict[str, Any]] = {}
+MEDIA_GROUP_DEBOUNCE_SECONDS = 1.5
+MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024
+
 eitaa_client = EitaayarClient(token=EITAAYAR_TOKEN, channel_id=EITAA_CHANNEL_ID)
+
+
+def sanitize_filename(filename: Optional[str]) -> str:
+    """
+    حفظ نام اصلی فایل (از جمله حروف فارسی و پسوند) همراه با حذف کاراکترهای غیرمجاز سیستم‌فایل
+    """
+    if not filename:
+        return "file.dat"
+    name = os.path.basename(filename).strip()
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name)
+    name = name.strip(" .")
+    return name or "file.dat"
+
+
+async def download_message_media(msg: Message, post_dir: str) -> Tuple[str, Optional[str], bool]:
+    """
+    دانلود رسانه یا سند پیام در مسیر اختصاصی پست با حفظ نام اصلی سند
+    خروجی: (media_type, file_path, is_too_large)
+    """
+    if msg.photo:
+        try:
+            photo_file = await msg.photo[-1].get_file()
+            os.makedirs(post_dir, exist_ok=True)
+            file_path = os.path.join(post_dir, f"photo_{msg.message_id}.jpg")
+            await photo_file.download_to_drive(file_path)
+            return "photo", file_path, False
+        except Exception as e:
+            logger.warning(f"Could not download photo: {e}")
+            return "photo", None, True
+
+    if msg.video:
+        file_size = msg.video.file_size or 0
+        if file_size > MAX_TELEGRAM_FILE_BYTES:
+            return "video", None, True
+        try:
+            video_file = await msg.video.get_file()
+            os.makedirs(post_dir, exist_ok=True)
+            file_path = os.path.join(post_dir, f"video_{msg.message_id}.mp4")
+            await video_file.download_to_drive(file_path)
+            return "video", file_path, False
+        except Exception as e:
+            logger.warning(f"Could not download video: {e}")
+            return "video", None, True
+
+    if msg.document:
+        file_size = msg.document.file_size or 0
+        if file_size > MAX_TELEGRAM_FILE_BYTES:
+            return "document", None, True
+        try:
+            doc_file = await msg.document.get_file()
+            os.makedirs(post_dir, exist_ok=True)
+            safe_name = sanitize_filename(msg.document.file_name)
+            file_path = os.path.join(post_dir, safe_name)
+            if os.path.exists(file_path):
+                stem, ext = os.path.splitext(safe_name)
+                file_path = os.path.join(post_dir, f"{stem}_{msg.message_id}{ext}")
+            await doc_file.download_to_drive(file_path)
+            return "document", file_path, False
+        except Exception as e:
+            logger.warning(f"Could not download document: {e}")
+            return "document", None, True
+
+    return "text", None, False
+
+
+async def build_and_send_preview(messages: List[Message]):
+    if not messages:
+        return
+
+    messages = sorted(messages, key=lambda m: m.message_id)
+    primary_msg = messages[0]
+
+    original_text = ""
+    for m in messages:
+        candidate = (m.text or m.caption or "").strip()
+        if candidate:
+            original_text = candidate
+            break
+
+    has_any_media = any(m.photo or m.video or m.document for m in messages)
+    if not original_text and not has_any_media:
+        return
+
+    post_id = str(uuid.uuid4())[:8]
+    post_dir = os.path.join("temp_media", post_id)
+
+    file_paths: List[str] = []
+    media_type = "text"
+    is_too_large = False
+
+    for m in messages:
+        m_type, f_path, too_large = await download_message_media(m, post_dir)
+        if media_type == "text" and m_type != "text":
+            media_type = m_type
+        if f_path:
+            file_paths.append(f_path)
+        if too_large:
+            is_too_large = True
+
+    formatted_text = EitaaFormatter.transform(original_text)
+    if not formatted_text and media_type != "text":
+        formatted_text = EitaaFormatter.DEFAULT_EITAA_SIGNATURE
+
+    PENDING_POSTS[post_id] = {
+        "original_text": original_text,
+        "formatted_text": formatted_text,
+        "media_type": media_type,
+        "file_path": file_paths[0] if file_paths else None,
+        "file_paths": file_paths,
+        "temp_dir": post_dir,
+        "author": primary_msg.from_user.full_name if primary_msg.from_user else "ادمین",
+    }
+
+    keyboard = [
+        [
+            InlineKeyboardButton("✅ تایید و ارسال به ایتا", callback_data=f"approve_{post_id}"),
+            InlineKeyboardButton("❌ لغو", callback_data=f"reject_{post_id}"),
+        ]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    char_count = len(formatted_text)
+    if len(messages) > 1 and media_type == "photo":
+        type_label = f"آلبوم تصاویر 📷 ({len(messages)} عکس)"
+    elif len(messages) > 1:
+        type_label = f"آلبوم رسانه 📎 ({len(messages)} فایل)"
+    elif media_type == "text":
+        type_label = "متنی 📄"
+    elif media_type == "photo":
+        type_label = "همراه با رسانه/تصویر 📷"
+    elif media_type == "document":
+        type_label = "سند / فایل 📎"
+    else:
+        type_label = "ویدئو 🎥"
+
+    preview_message = (
+        f"📝 پیش‌نمایش پست بهینه‌شده برای ایتا\n"
+        f"▫️ تعداد کاراکتر: {char_count} (سقف مجاز ایتا: ۱۰۰۰)\n"
+        f"▫️ نوع: {type_label}\n"
+    )
+    if is_too_large:
+        preview_message += (
+            "\n⚠️ توجه: حجم فایل ارسالی بیش از ۲۰ مگابایت است (محدودیت دانلود تلگرام). "
+            "در صورت تایید، متن خبر منتشر شده و فایل را به صورت دستی در ایتا فوروارد نمایید.\n"
+        )
+
+    preview_message += (
+        f"────────────────────\n"
+        f"{formatted_text}\n"
+        f"────────────────────\n"
+        f"👆 آیا برای انتشار در کانال ایتا مورد تایید است؟"
+    )
+
+    first_file = file_paths[0] if file_paths else None
+    try:
+        if first_file and os.path.exists(first_file) and len(preview_message) <= 1024:
+            with open(first_file, "rb") as media_f:
+                if media_type == "photo":
+                    await primary_msg.reply_photo(
+                        photo=media_f,
+                        caption=preview_message,
+                        reply_markup=reply_markup,
+                    )
+                elif media_type == "document":
+                    await primary_msg.reply_document(
+                        document=media_f,
+                        caption=preview_message,
+                        reply_markup=reply_markup,
+                    )
+                else:
+                    await primary_msg.reply_video(
+                        video=media_f,
+                        caption=preview_message,
+                        reply_markup=reply_markup,
+                    )
+        else:
+            await primary_msg.reply_text(
+                preview_message,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+    except Exception as e:
+        logger.error(f"Error sending media preview, falling back to text preview: {e}")
+        try:
+            await primary_msg.reply_text(
+                preview_message,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+        except Exception as fallback_err:
+            logger.error(f"Error sending text fallback preview: {fallback_err}")
+
+
+async def _flush_media_group(group_id: str):
+    try:
+        await asyncio.sleep(MEDIA_GROUP_DEBOUNCE_SECONDS)
+        group_data = MEDIA_GROUPS.pop(group_id, None)
+        if not group_data:
+            return
+        await build_and_send_preview(group_data.get("messages", []))
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        logger.exception(f"Error processing media group {group_id}: {e}")
+
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     help_text = (
@@ -56,6 +272,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     await update.message.reply_text(help_text, parse_mode="Markdown")
 
+
 async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if not msg:
@@ -65,116 +282,18 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
     if not original_text and not msg.photo and not msg.video and not msg.document:
         return
 
-    formatted_text = EitaaFormatter.transform(original_text)
-    post_id = str(uuid.uuid4())[:8]
-    file_path = None
-    media_type = "text"
+    if msg.media_group_id:
+        group_id = str(msg.media_group_id)
+        group_entry = MEDIA_GROUPS.setdefault(group_id, {"messages": [], "task": None})
+        group_entry["messages"].append(msg)
+        prev_task = group_entry.get("task")
+        if prev_task and not prev_task.done():
+            prev_task.cancel()
+        group_entry["task"] = asyncio.create_task(_flush_media_group(group_id))
+        return
 
-    is_too_large = False
-    if msg.photo:
-        media_type = "photo"
-        try:
-            photo_file = await msg.photo[-1].get_file()
-            os.makedirs("temp_media", exist_ok=True)
-            file_path = f"temp_media/{post_id}.jpg"
-            await photo_file.download_to_drive(file_path)
-        except Exception as e:
-            logger.warning(f"Could not download photo: {e}")
-            file_path = None
-            is_too_large = True
-    elif msg.video:
-        media_type = "video"
-        file_size = msg.video.file_size or 0
-        if file_size > 20 * 1024 * 1024:
-            is_too_large = True
-        else:
-            try:
-                video_file = await msg.video.get_file()
-                os.makedirs("temp_media", exist_ok=True)
-                file_path = f"temp_media/{post_id}.mp4"
-                await video_file.download_to_drive(file_path)
-            except Exception as e:
-                logger.warning(f"Could not download video: {e}")
-                file_path = None
-                is_too_large = True
-    elif msg.document:
-        media_type = "document"
-        file_size = msg.document.file_size or 0
-        if file_size > 20 * 1024 * 1024:
-            is_too_large = True
-        else:
-            try:
-                doc_file = await msg.document.get_file()
-                os.makedirs("temp_media", exist_ok=True)
-                orig_name = msg.document.file_name or "file.dat"
-                file_path = f"temp_media/{post_id}_{orig_name}"
-                await doc_file.download_to_drive(file_path)
-            except Exception as e:
-                logger.warning(f"Could not download document: {e}")
-                file_path = None
-                is_too_large = True
+    await build_and_send_preview([msg])
 
-    PENDING_POSTS[post_id] = {
-        "original_text": original_text,
-        "formatted_text": formatted_text,
-        "media_type": media_type,
-        "file_path": file_path,
-        "author": msg.from_user.full_name if msg.from_user else "ادمین"
-    }
-
-    keyboard = [
-        [
-            InlineKeyboardButton("✅ تایید و ارسال به ایتا", callback_data=f"approve_{post_id}"),
-            InlineKeyboardButton("❌ لغو", callback_data=f"reject_{post_id}")
-        ]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-
-    char_count = len(formatted_text)
-    preview_message = (
-        f"📝 پیش‌نمایش پست بهینه‌شده برای ایتا\n"
-        f"▫️ تعداد کاراکتر: {char_count} (سقف مجاز ایتا: ۱۰۰۰)\n"
-        f"▫️ نوع: {'متنی 📄' if media_type == 'text' else 'همراه با رسانه/تصویر 📷' if media_type == 'photo' else 'سند / فایل 📎' if media_type == 'document' else 'ویدئو 🎥'}\n"
-    )
-    if is_too_large:
-        preview_message += "\n⚠️ توجه: حجم فایل ارسالی بیش از ۲۰ مگابایت است (محدودیت دانلود تلگرام). در صورت تایید، متن خبر منتشر شده و ویدیو را به صورت دستی در ایتا فوروارد نمایید.\n"
-
-    preview_message += (
-        f"────────────────────\n"
-        f"{formatted_text}\n"
-        f"────────────────────\n"
-        f"👆 آیا برای انتشار در کانال ایتا مورد تایید است؟"
-    )
-
-    try:
-        if file_path and os.path.exists(file_path):
-            with open(file_path, "rb") as media_f:
-                if media_type == "photo":
-                    await msg.reply_photo(
-                        photo=media_f,
-                        caption=preview_message,
-                        reply_markup=reply_markup
-                    )
-                elif media_type == "document":
-                    await msg.reply_document(
-                        document=media_f,
-                        caption=preview_message,
-                        reply_markup=reply_markup
-                    )
-                else:
-                    await msg.reply_video(
-                        video=media_f,
-                        caption=preview_message,
-                        reply_markup=reply_markup
-                    )
-        else:
-            await msg.reply_text(
-                preview_message,
-                reply_markup=reply_markup,
-                disable_web_page_preview=True
-            )
-    except Exception as e:
-        logger.error(f"Error sending preview: {e}")
 
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -196,28 +315,38 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await query.edit_message_caption(caption=load_msg) if query.message.caption else await query.edit_message_text(load_msg)
 
         formatted_text = post_data["formatted_text"]
-        file_path = post_data["file_path"]
+        file_paths = post_data.get("file_paths") or (
+            [post_data["file_path"]] if post_data.get("file_path") else []
+        )
+        existing_files = [p for p in file_paths if p and os.path.exists(p)]
 
-        if file_path and os.path.exists(file_path):
-            resp = eitaa_client.send_file(file_path, caption=formatted_text)
+        if existing_files:
+            resp = await asyncio.to_thread(eitaa_client.send_file, existing_files[0], formatted_text)
+            if (resp.get("status") or resp.get("ok")) and len(existing_files) > 1:
+                for extra_file in existing_files[1:]:
+                    await asyncio.to_thread(eitaa_client.send_file, extra_file, "")
         else:
-            resp = eitaa_client.send_message(formatted_text)
+            resp = await asyncio.to_thread(eitaa_client.send_message, formatted_text)
 
-        if file_path and os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception:
-                pass
+        temp_dir = post_data.get("temp_dir")
+        if temp_dir and os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        for p in existing_files:
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
 
         if resp.get("status") or resp.get("ok"):
             status_text = (
-                f"✅ **پست با موفقیت در کانال ایتا منتشر شد.**\n"
+                f"✅ پست با موفقیت در کانال ایتا منتشر شد.\n"
                 f"👤 تاییدکننده: {user_name}\n"
                 f"📢 کانال مقصد: ایتا روابط عمومی"
             )
         else:
             err = resp.get("error") or resp.get("message") or "خطای نامشخص"
-            status_text = f"❌ **خطا در ارسال به ایتا:**\n`{err}`"
+            status_text = f"❌ خطا در ارسال به ایتا:\n{err}"
 
         del PENDING_POSTS[post_id]
         try:
@@ -229,14 +358,20 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             logger.error(f"Error updating approve status: {e}")
 
     elif action == "reject":
-        file_path = post_data.get("file_path")
-        if file_path and os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception:
-                pass
+        temp_dir = post_data.get("temp_dir")
+        if temp_dir and os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        file_paths = post_data.get("file_paths") or (
+            [post_data["file_path"]] if post_data.get("file_path") else []
+        )
+        for p in file_paths:
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
         del PENDING_POSTS[post_id]
-        reject_text = f"❌ **ارسال این پست به ایتا توسط {user_name} لغو شد.**"
+        reject_text = f"❌ ارسال این پست به ایتا توسط {user_name} لغو شد."
         try:
             if query.message.caption:
                 await query.edit_message_caption(caption=reject_text)
@@ -244,6 +379,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 await query.edit_message_text(text=reject_text)
         except Exception as e:
             logger.error(f"Error updating reject status: {e}")
+
 
 def main():
     if not TELEGRAM_BOT_TOKEN:
@@ -257,11 +393,14 @@ def main():
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO | filters.VIDEO | filters.Document.ALL, handle_incoming_message))
+    app.add_handler(
+        MessageHandler(filters.TEXT | filters.PHOTO | filters.VIDEO | filters.Document.ALL, handle_incoming_message)
+    )
     app.add_handler(CallbackQueryHandler(handle_callback_query))
 
     print("✅ بات آماده به کار و گوش به زنگ پیام‌های گروه است.")
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
