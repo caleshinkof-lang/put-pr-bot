@@ -62,7 +62,7 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
         return
 
     original_text = msg.text or msg.caption or ""
-    if not original_text and not msg.photo and not msg.video:
+    if not original_text and not msg.photo and not msg.video and not msg.document:
         return
 
     formatted_text = EitaaFormatter.transform(original_text)
@@ -97,6 +97,22 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
                 logger.warning(f"Could not download video: {e}")
                 file_path = None
                 is_too_large = True
+    elif msg.document:
+        media_type = "document"
+        file_size = msg.document.file_size or 0
+        if file_size > 20 * 1024 * 1024:
+            is_too_large = True
+        else:
+            try:
+                doc_file = await msg.document.get_file()
+                os.makedirs("temp_media", exist_ok=True)
+                orig_name = msg.document.file_name or "file.dat"
+                file_path = f"temp_media/{post_id}_{orig_name}"
+                await doc_file.download_to_drive(file_path)
+            except Exception as e:
+                logger.warning(f"Could not download document: {e}")
+                file_path = None
+                is_too_large = True
 
     PENDING_POSTS[post_id] = {
         "original_text": original_text,
@@ -118,7 +134,7 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
     preview_message = (
         f"📝 پیش‌نمایش پست بهینه‌شده برای ایتا\n"
         f"▫️ تعداد کاراکتر: {char_count} (سقف مجاز ایتا: ۱۰۰۰)\n"
-        f"▫️ نوع: {'متنی 📄' if media_type == 'text' else 'همراه با رسانه/تصویر 📷' if media_type == 'photo' else 'ویدئو 🎥'}\n"
+        f"▫️ نوع: {'متنی 📄' if media_type == 'text' else 'همراه با رسانه/تصویر 📷' if media_type == 'photo' else 'سند / فایل 📎' if media_type == 'document' else 'ویدئو 🎥'}\n"
     )
     if is_too_large:
         preview_message += "\n⚠️ توجه: حجم فایل ارسالی بیش از ۲۰ مگابایت است (محدودیت دانلود تلگرام). در صورت تایید، متن خبر منتشر شده و ویدیو را به صورت دستی در ایتا فوروارد نمایید.\n"
@@ -136,6 +152,12 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
                 if media_type == "photo":
                     await msg.reply_photo(
                         photo=media_f,
+                        caption=preview_message,
+                        reply_markup=reply_markup
+                    )
+                elif media_type == "document":
+                    await msg.reply_document(
+                        document=media_f,
                         caption=preview_message,
                         reply_markup=reply_markup
                     )
@@ -235,7 +257,7 @@ def main():
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO | filters.VIDEO, handle_incoming_message))
+    app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO | filters.VIDEO | filters.Document.ALL, handle_incoming_message))
     app.add_handler(CallbackQueryHandler(handle_callback_query))
 
     print("✅ بات آماده به کار و گوش به زنگ پیام‌های گروه است.")
