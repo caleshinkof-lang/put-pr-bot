@@ -56,10 +56,9 @@ class EitaaFormatter:
                 "",
                 result,
             ).strip()
-            if result:
-                result = f"{result}\n\n{cls.DEFAULT_EITAA_SIGNATURE}"
-            else:
-                result = cls.DEFAULT_EITAA_SIGNATURE
+            if not result or not result.strip():
+                return ""
+            result = f"{result}\n\n{cls.DEFAULT_EITAA_SIGNATURE}"
 
         # ۳. جایگزینی لینک‌های متنی هایپرلینک شده (مارک‌داون) به فرمت لینک خام سازگار با ایتا
         # ایتا معمولا لینک‌های ساده متنی با https://eitaa.com/... را بهتر و با پیش‌نمایش تمیزتر نمایش می‌دهد
