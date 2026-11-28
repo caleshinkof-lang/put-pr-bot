@@ -110,29 +110,29 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
         f"👆 آیا برای انتشار در کانال ایتا مورد تایید است؟"
     )
 
-    if file_path and os.path.exists(file_path):
-        with open(file_path, "rb") as media_f:
-            if media_type == "photo":
-                await msg.reply_photo(
-                    photo=media_f,
-                    caption=preview_message,
-                    reply_markup=reply_markup,
-                    parse_mode="Markdown"
-                )
-            else:
-                await msg.reply_video(
-                    video=media_f,
-                    caption=preview_message,
-                    reply_markup=reply_markup,
-                    parse_mode="Markdown"
-                )
-    else:
-        await msg.reply_text(
-            preview_message,
-            reply_markup=reply_markup,
-            parse_mode="Markdown",
-            disable_web_page_preview=True
-        )
+    try:
+        if file_path and os.path.exists(file_path):
+            with open(file_path, "rb") as media_f:
+                if media_type == "photo":
+                    await msg.reply_photo(
+                        photo=media_f,
+                        caption=preview_message,
+                        reply_markup=reply_markup
+                    )
+                else:
+                    await msg.reply_video(
+                        video=media_f,
+                        caption=preview_message,
+                        reply_markup=reply_markup
+                    )
+        else:
+            await msg.reply_text(
+                preview_message,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True
+            )
+    except Exception as e:
+        logger.error(f"Error sending preview: {e}")
 
 async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -178,10 +178,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             status_text = f"❌ **خطا در ارسال به ایتا:**\n`{err}`"
 
         del PENDING_POSTS[post_id]
-        if query.message.caption:
-            await query.edit_message_caption(caption=status_text, parse_mode="Markdown")
-        else:
-            await query.edit_message_text(text=status_text, parse_mode="Markdown")
+        try:
+            if query.message.caption:
+                await query.edit_message_caption(caption=status_text)
+            else:
+                await query.edit_message_text(text=status_text)
+        except Exception as e:
+            logger.error(f"Error updating approve status: {e}")
 
     elif action == "reject":
         file_path = post_data.get("file_path")
@@ -192,10 +195,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 pass
         del PENDING_POSTS[post_id]
         reject_text = f"❌ **ارسال این پست به ایتا توسط {user_name} لغو شد.**"
-        if query.message.caption:
-            await query.edit_message_caption(caption=reject_text, parse_mode="Markdown")
-        else:
-            await query.edit_message_text(text=reject_text, parse_mode="Markdown")
+        try:
+            if query.message.caption:
+                await query.edit_message_caption(caption=reject_text)
+            else:
+                await query.edit_message_text(text=reject_text)
+        except Exception as e:
+            logger.error(f"Error updating reject status: {e}")
 
 def main():
     if not TELEGRAM_BOT_TOKEN:
