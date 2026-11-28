@@ -54,7 +54,8 @@ logger = logging.getLogger(__name__)
 PENDING_POSTS: Dict[str, Dict[str, Any]] = {}
 MEDIA_GROUPS: Dict[str, Dict[str, Any]] = {}
 MEDIA_GROUP_DEBOUNCE_SECONDS = 1.5
-MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024
+MAX_TELEGRAM_DOWNLOAD_BYTES = 20 * 1024 * 1024  # سقف دانلود getFile در API تلگرام (۲۰ مگابایت)
+MAX_BOT_FILE_BYTES = 50 * 1024 * 1024           # سقف ۵۰ مگابایت فایل
 
 eitaa_client = EitaayarClient(token=EITAAYAR_TOKEN, channel_id=EITAA_CHANNEL_ID)
 
@@ -71,40 +72,66 @@ def sanitize_filename(filename: Optional[str]) -> str:
     return name or "file.dat"
 
 
-async def download_message_media(msg: Message, post_dir: str) -> Tuple[str, Optional[str], bool]:
+async def download_message_media(msg: Message, post_dir: str) -> Tuple[str, Optional[str], Optional[float]]:
     """
     دانلود رسانه یا سند پیام در مسیر اختصاصی پست با حفظ نام اصلی سند
-    خروجی: (media_type, file_path, is_too_large)
+    خروجی: (media_type, file_path, too_large_mb)
     """
     if msg.photo:
+        file_size = msg.photo[-1].file_size or 0
+        size_mb = file_size / (1024 * 1024)
+        if file_size > MAX_TELEGRAM_DOWNLOAD_BYTES:
+            if file_size <= MAX_BOT_FILE_BYTES:
+                logger.warning(
+                    f"Photo ({size_mb:.1f} MB) exceeds Telegram 20 MB download limit (within 50 MB threshold); skipping download."
+                )
+            else:
+                logger.warning(f"Photo ({size_mb:.1f} MB) exceeds 50 MB limit; skipping download.")
+            return "photo", None, round(size_mb, 1)
         try:
             photo_file = await msg.photo[-1].get_file()
             os.makedirs(post_dir, exist_ok=True)
             file_path = os.path.join(post_dir, f"photo_{msg.message_id}.jpg")
             await photo_file.download_to_drive(file_path)
-            return "photo", file_path, False
+            return "photo", file_path, None
         except Exception as e:
-            logger.warning(f"Could not download photo: {e}")
-            return "photo", None, True
+            logger.warning(f"Could not download photo ({size_mb:.1f} MB): {e}")
+            return "photo", None, round(size_mb, 1)
 
     if msg.video:
         file_size = msg.video.file_size or 0
-        if file_size > MAX_TELEGRAM_FILE_BYTES:
-            return "video", None, True
+        size_mb = file_size / (1024 * 1024)
+        if file_size > MAX_TELEGRAM_DOWNLOAD_BYTES:
+            if file_size <= MAX_BOT_FILE_BYTES:
+                logger.warning(
+                    f"Video ({size_mb:.1f} MB) exceeds Telegram 20 MB download limit (up to 50 MB threshold); skipping download."
+                )
+            else:
+                logger.warning(f"Video ({size_mb:.1f} MB) exceeds 50 MB limit; skipping download.")
+            return "video", None, round(size_mb, 1)
         try:
             video_file = await msg.video.get_file()
             os.makedirs(post_dir, exist_ok=True)
             file_path = os.path.join(post_dir, f"video_{msg.message_id}.mp4")
             await video_file.download_to_drive(file_path)
-            return "video", file_path, False
+            return "video", file_path, None
         except Exception as e:
-            logger.warning(f"Could not download video: {e}")
-            return "video", None, True
+            logger.warning(f"Could not download video ({size_mb:.1f} MB): {e}")
+            return "video", None, round(size_mb, 1)
 
     if msg.document:
         file_size = msg.document.file_size or 0
-        if file_size > MAX_TELEGRAM_FILE_BYTES:
-            return "document", None, True
+        size_mb = file_size / (1024 * 1024)
+        if file_size > MAX_TELEGRAM_DOWNLOAD_BYTES:
+            if file_size <= MAX_BOT_FILE_BYTES:
+                logger.warning(
+                    f"Document '{msg.document.file_name}' ({size_mb:.1f} MB) exceeds Telegram 20 MB download limit (up to 50 MB threshold); skipping download."
+                )
+            else:
+                logger.warning(
+                    f"Document '{msg.document.file_name}' ({size_mb:.1f} MB) exceeds 50 MB limit; skipping download."
+                )
+            return "document", None, round(size_mb, 1)
         try:
             doc_file = await msg.document.get_file()
             os.makedirs(post_dir, exist_ok=True)
@@ -114,12 +141,12 @@ async def download_message_media(msg: Message, post_dir: str) -> Tuple[str, Opti
                 stem, ext = os.path.splitext(safe_name)
                 file_path = os.path.join(post_dir, f"{stem}_{msg.message_id}{ext}")
             await doc_file.download_to_drive(file_path)
-            return "document", file_path, False
+            return "document", file_path, None
         except Exception as e:
-            logger.warning(f"Could not download document: {e}")
-            return "document", None, True
+            logger.warning(f"Could not download document ({size_mb:.1f} MB): {e}")
+            return "document", None, round(size_mb, 1)
 
-    return "text", None, False
+    return "text", None, None
 
 
 async def build_and_send_preview(messages: List[Message]):
@@ -146,19 +173,19 @@ async def build_and_send_preview(messages: List[Message]):
     file_paths: List[str] = []
     media_type = "text"
     is_too_large = False
+    too_large_sizes: List[float] = []
 
     for m in messages:
-        m_type, f_path, too_large = await download_message_media(m, post_dir)
+        m_type, f_path, too_large_mb = await download_message_media(m, post_dir)
         if media_type == "text" and m_type != "text":
             media_type = m_type
         if f_path:
             file_paths.append(f_path)
-        if too_large:
+        if too_large_mb is not None:
             is_too_large = True
+            too_large_sizes.append(too_large_mb)
 
     formatted_text = EitaaFormatter.transform(original_text)
-    if not formatted_text and media_type != "text":
-        formatted_text = EitaaFormatter.DEFAULT_EITAA_SIGNATURE
 
     PENDING_POSTS[post_id] = {
         "original_text": original_text,
@@ -198,14 +225,23 @@ async def build_and_send_preview(messages: List[Message]):
         f"▫️ نوع: {type_label}\n"
     )
     if is_too_large:
-        preview_message += (
-            "\n⚠️ توجه: حجم فایل ارسالی بیش از ۲۰ مگابایت است (محدودیت دانلود تلگرام). "
-            "در صورت تایید، متن خبر منتشر شده و فایل را به صورت دستی در ایتا فوروارد نمایید.\n"
-        )
+        max_mb = max(too_large_sizes) if too_large_sizes else 0.0
+        size_info = f" ({max_mb:.1f} مگابایت)" if max_mb > 0 else ""
+        if max_mb > 50.0:
+            preview_message += (
+                f"\n⚠️ توجه: حجم فایل ارسالی{size_info} بیش از سقف ۵۰ مگابایت است و امکان دانلود خودکار آن وجود ندارد. "
+                "در صورت تایید، متن خبر منتشر شده و فایل را به صورت دستی در ایتا فوروارد نمایید.\n"
+            )
+        else:
+            preview_message += (
+                f"\n⚠️ توجه: حجم فایل ارسالی{size_info} بیش از سقف ۲۰ مگابایت دانلود ربات تلگرام (تا سقف ۵۰ مگابایت) است. "
+                "در صورت تایید، متن خبر منتشر شده و فایل را به صورت دستی در ایتا فوروارد نمایید.\n"
+            )
 
+    preview_body = formatted_text if formatted_text else "(بدون کپشن)"
     preview_message += (
         f"────────────────────\n"
-        f"{formatted_text}\n"
+        f"{preview_body}\n"
         f"────────────────────\n"
         f"👆 آیا برای انتشار در کانال ایتا مورد تایید است؟"
     )
@@ -325,8 +361,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             if (resp.get("status") or resp.get("ok")) and len(existing_files) > 1:
                 for extra_file in existing_files[1:]:
                     await asyncio.to_thread(eitaa_client.send_file, extra_file, "")
-        else:
+        elif formatted_text:
             resp = await asyncio.to_thread(eitaa_client.send_message, formatted_text)
+        else:
+            resp = {
+                "status": False,
+                "error": "فایل بیش از سقف دانلود ۲۰ مگابایت تلگرام بود و متنی برای انتشار وجود ندارد. لطفاً فایل را مستقیماً در ایتا ارسال نمایید.",
+            }
 
         temp_dir = post_data.get("temp_dir")
         if temp_dir and os.path.exists(temp_dir):
