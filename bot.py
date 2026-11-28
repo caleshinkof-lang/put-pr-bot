@@ -70,18 +70,33 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
     file_path = None
     media_type = "text"
 
+    is_too_large = False
     if msg.photo:
         media_type = "photo"
-        photo_file = await msg.photo[-1].get_file()
-        os.makedirs("temp_media", exist_ok=True)
-        file_path = f"temp_media/{post_id}.jpg"
-        await photo_file.download_to_drive(file_path)
+        try:
+            photo_file = await msg.photo[-1].get_file()
+            os.makedirs("temp_media", exist_ok=True)
+            file_path = f"temp_media/{post_id}.jpg"
+            await photo_file.download_to_drive(file_path)
+        except Exception as e:
+            logger.warning(f"Could not download photo: {e}")
+            file_path = None
+            is_too_large = True
     elif msg.video:
         media_type = "video"
-        video_file = await msg.video.get_file()
-        os.makedirs("temp_media", exist_ok=True)
-        file_path = f"temp_media/{post_id}.mp4"
-        await video_file.download_to_drive(file_path)
+        file_size = msg.video.file_size or 0
+        if file_size > 20 * 1024 * 1024:
+            is_too_large = True
+        else:
+            try:
+                video_file = await msg.video.get_file()
+                os.makedirs("temp_media", exist_ok=True)
+                file_path = f"temp_media/{post_id}.mp4"
+                await video_file.download_to_drive(file_path)
+            except Exception as e:
+                logger.warning(f"Could not download video: {e}")
+                file_path = None
+                is_too_large = True
 
     PENDING_POSTS[post_id] = {
         "original_text": original_text,
@@ -101,9 +116,14 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
 
     char_count = len(formatted_text)
     preview_message = (
-        f"📝 **پیش‌نمایش پست بهینه‌شده برای ایتا**\n"
+        f"📝 پیش‌نمایش پست بهینه‌شده برای ایتا\n"
         f"▫️ تعداد کاراکتر: {char_count} (سقف مجاز ایتا: ۱۰۰۰)\n"
-        f"▫️ نوع: {'متنی 📄' if media_type == 'text' else 'همراه با رسانه/تصویر 📷'}\n\n"
+        f"▫️ نوع: {'متنی 📄' if media_type == 'text' else 'همراه با رسانه/تصویر 📷' if media_type == 'photo' else 'ویدئو 🎥'}\n"
+    )
+    if is_too_large:
+        preview_message += "\n⚠️ توجه: حجم فایل ارسالی بیش از ۲۰ مگابایت است (محدودیت دانلود تلگرام). در صورت تایید، متن خبر منتشر شده و ویدیو را به صورت دستی در ایتا فوروارد نمایید.\n"
+
+    preview_message += (
         f"────────────────────\n"
         f"{formatted_text}\n"
         f"────────────────────\n"
